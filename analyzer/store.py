@@ -60,6 +60,14 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+class _ClosingConnection(sqlite3.Connection):
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
 class Store:
     def __init__(self, database, source_root, privacy_mode=False):
         self.path = Path(database).resolve()
@@ -91,7 +99,7 @@ class Store:
             con.execute('INSERT OR IGNORE INTO config VALUES (?,?)', ('data_revision', '0'))
 
     def connect(self):
-        con = sqlite3.connect(str(self.path), timeout=30)
+        con = sqlite3.connect(str(self.path), timeout=30, factory=_ClosingConnection)
         con.row_factory = sqlite3.Row
         con.execute('PRAGMA journal_mode=WAL')
         return con

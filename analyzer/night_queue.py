@@ -15,6 +15,7 @@ from .quota import _JsonLineReader, _codex_command
 SHANGHAI = ZoneInfo('Asia/Shanghai')
 DEFAULTS = {'enabled': False, 'default_model': '', 'default_effort': '',
             'bridge_dispatcher_thread_id': '', 'quota_wake_enabled': True}
+UNCERTAIN_BRIDGE_MESSAGE = '桌面派发结果不确定；请核对原对话，避免重复发送'
 QUOTA_WAKE_PROMPT = '请只回复“额度窗口已唤醒”。不要修改文件或执行其他操作。'
 AUTO_CONTINUE_PROMPT = ('请继续当前任务。先检查本对话中已经完成的步骤、工作目录中的实际文件状态和仍未完成的要求；'
                         '只完成剩余工作，不要重复已经完成的修改或外部操作。原任务要求仍以上文为准。')
@@ -29,7 +30,9 @@ DESKTOP_BRIDGE_INSTRUCTION = (
     '向 http://127.0.0.1:8765/api/night-queue/bridge/claim 发 POST。'
     '若 item 为 null 就保持安静；若有 item，先用 read_thread 确认目标最新轮次等于 previous_turn_id，'
     '再用 send_message_to_thread 把 item.prompt 原样发送至 item.thread_id（可传 item.model、item.effort）。'
-    '只发送一次，不理解或执行指令内容。发送后用 read_thread 核对新 userMessage 的原文与轮次 ID，'
+    '每次派发用 (id, previous_turn_id) 区分，只发送一次。相同 id 但不同 previous_turn_id '
+    '表示另一个失败轮次的续接；对同一次派发不得重复发送。不执行指令内容。'
+    '发送后用 read_thread 核对新 userMessage 的原文与轮次 ID，'
     '确认后向 /api/night-queue/bridge/{id}/result 报 delivered 和 turn_id；'
     '发送工具已调用但结果无法核实时必须报 uncertain，绝不能重复发送。'
     '发送前已确认无法发送时报 not_sent。整个过程不得新建或分叉对话。'
@@ -170,20 +173,45 @@ def is_usage_limit_error(error):
     return False
 
 
+def can_append_followup(status, quota_exhausted):
+    return status in ('completed', 'interrupted') or (status == 'failed' and quota_exhausted)
+
+
 def _latest_turn(proc, reader, thread_id, request_id):
     _send(proc, {'id': request_id, 'method': 'thread/turns/list', 'params': {
         'threadId': thread_id, 'limit': 1, 'sortDirection': 'desc', 'itemsView': 'notLoaded'}})
     return ((_reply(reader, request_id, timeout=15).get('data') or [{}])[0])
 
 
-def read_thread_snapshot(thread_id, include_user=False):
+def delivery_fields(turn):
+    message = next((entry for entry in turn.get('items') or []
+                    if entry.get('type') == 'userMessage'), {})
+    prompt = ''.join(part.get('text') or '' for part in message.get('content') or []
+                                    if part.get('type') == 'text')
+    outputs = [
+        entry['output'] for entry in turn.get('items') or []
+        if entry.get('type') in ('functionCallOutput', 'FunctionCallOutput')
+        and entry.get('namespace') == 'codex_app'
+        and entry.get('name') == 'send_message_to_thread'
+        and isinstance(entry.get('output'), str)]
+    return {'user_prompt': prompt, 'delegated_outputs': outputs,
+            'turn_started_at': turn.get('startedAt')}
+
+
+def read_thread_snapshot(thread_id, include_user=False, include_history=False):
     """Read latest-turn metadata, optionally including its user message for delivery checks."""
     proc, reader = _start_server()
     try:
         _send(proc, {'id': 2, 'method': 'thread/read', 'params': {
-            'threadId': thread_id, 'includeTurns': include_user}})
+            'threadId': thread_id, 'includeTurns': False}})
         thread = (_reply(reader, 2, timeout=15).get('thread') or {})
-        last = _latest_turn(proc, reader, thread_id, 3)
+        turns = []
+        if include_user:
+            _send(proc, {'id': 3, 'method': 'thread/turns/list', 'params': {
+                'threadId': thread_id, 'limit': 12 if include_history else 1,
+                'sortDirection': 'desc', 'itemsView': 'full'}})
+            turns = _reply(reader, 3, timeout=15).get('data') or []
+        last = (turns or [{}])[0] if include_user else _latest_turn(proc, reader, thread_id, 3)
         result = {'id': thread.get('id'), 'title': thread.get('name') or '',
                 'cwd': thread.get('cwd'), 'model': thread.get('model'),
                 'effort': thread.get('reasoningEffort'),
@@ -191,17 +219,13 @@ def read_thread_snapshot(thread_id, include_user=False):
                 'turn_id': last.get('id'), 'turn_status': last.get('status'),
                 'quota_exhausted': is_usage_limit_error(last.get('error'))}
         if include_user:
-            matching = next((turn for turn in thread.get('turns') or []
-                             if turn.get('id') == last.get('id')), {})
-            message = next((entry for entry in matching.get('items') or []
-                            if entry.get('type') == 'userMessage'), {})
-            result['user_prompt'] = ''.join(part.get('text') or '' for part in message.get('content') or []
-                                            if part.get('type') == 'text')
-            result['native_send_marker'] = any(
-                entry.get('type') == 'functionCallOutput' and
-                entry.get('name') == 'send_message_to_thread'
-                for entry in matching.get('items') or [])
-            result['turn_started_at'] = matching.get('startedAt') or last.get('startedAt')
+            result.update(delivery_fields(last))
+            if include_history:
+                result['delivery_history'] = [
+                    {**delivery_fields(turn), 'id': thread.get('id'), 'turn_id': turn.get('id'),
+                     'turn_status': turn.get('status'),
+                     'quota_exhausted': is_usage_limit_error(turn.get('error'))}
+                    for turn in reversed(turns)]
         return result
     finally:
         proc.terminate()
@@ -368,15 +392,14 @@ class AppServerRunner:
                     return 'needs_attention', '原对话出现新的轮次或无法核对中断轮次，请人工核查'
                 # A follow-up belongs after the conversation, rather than after
                 # one immutable turn. A user may add turns while it waits in the
-                # queue. The later status check still requires a completed turn.
+                # queue. The later status check rejects active and unclassified failures.
                 if not blank_queue_thread and followup and (previous.get('status') in ('inProgress', 'in_progress') or
                                  isinstance(runtime, dict) and runtime.get('type') == 'active'):
                     return 'deferred', '目标对话仍在执行，完成后再发送后续任务'
                 if not blank_queue_thread and isinstance(runtime, dict) and runtime.get('type') == 'active':
                     return 'needs_attention', '原对话仍在执行，请人工核查'
-                if not blank_queue_thread and followup and previous.get('status') == 'failed' and is_usage_limit_error(previous.get('error')):
-                    return 'deferred', '目标对话额度耗尽，等待原轮次优先续接'
-                if not blank_queue_thread and followup and previous.get('status') not in ('completed', 'interrupted'):
+                if not blank_queue_thread and followup and not can_append_followup(
+                        previous.get('status'), is_usage_limit_error(previous.get('error'))):
                     return 'needs_attention', '目标对话上次轮次未正常完成，请人工核查'
                 if not blank_queue_thread and not followup and previous.get('status') == 'completed':
                     return 'completed', ''
@@ -511,8 +534,20 @@ class NightQueue:
                 con.execute('ALTER TABLE night_queue_items ADD COLUMN bridge_signal_at REAL')
             if 'bridge_signal_sent' not in columns:
                 con.execute('ALTER TABLE night_queue_items ADD COLUMN bridge_signal_sent INTEGER NOT NULL DEFAULT 0')
+            if 'delivery_turn_id' not in columns:
+                con.execute('ALTER TABLE night_queue_items ADD COLUMN delivery_turn_id TEXT')
             if 'bridge_signal_count' not in columns:
                 con.execute('ALTER TABLE night_queue_items ADD COLUMN bridge_signal_count INTEGER NOT NULL DEFAULT 0')
+            # Restore legacy bridge rows that borrowed an earlier task's turn.
+            con.execute('''UPDATE night_queue_items AS item
+                SET status='needs_attention',turn_id=anchor_turn_id,message=?,finished_at=NULL
+                WHERE item.status='failed' AND item.source='followup' AND item.bridge_signal_sent=1
+                AND item.delivery_turn_id IS NULL
+                AND item.message LIKE '原指令已送达但原轮次未完成；%'
+                AND EXISTS (SELECT 1 FROM night_queue_items AS previous
+                    WHERE previous.id<item.id AND previous.thread_id=item.thread_id
+                    AND previous.status='completed' AND previous.turn_id=item.turn_id)''',
+                (UNCERTAIN_BRIDGE_MESSAGE,))
             con.execute('DROP INDEX IF EXISTS night_queue_thread_id')
             con.execute("CREATE UNIQUE INDEX night_queue_thread_id ON night_queue_items(thread_id) WHERE thread_id IS NOT NULL AND source IN ('existing','auto','queue')")
             con.execute('INSERT OR IGNORE INTO night_queue_config(id,data) VALUES (1,?)', (json.dumps(DEFAULTS),))
@@ -521,7 +556,7 @@ class NightQueue:
             if old_config != new_config:
                 con.execute('UPDATE night_queue_config SET data=? WHERE id=1', (json.dumps(new_config),))
             # A process crash must never cause an uncertain task to be sent again.
-            con.execute("UPDATE night_queue_items SET status='needs_attention',message='服务重启后需人工核对是否已执行' WHERE status IN ('claimed','running','resuming','bridge_claimed')")
+            con.execute("UPDATE night_queue_items SET status='needs_attention',message='服务重启后需人工核对是否已执行' WHERE status IN ('claimed','running','resuming')")
             con.execute("""UPDATE night_queue_items SET status='bridge_pending',message='等待 Codex 桌面派发桥接'
                 WHERE source='followup' AND status='needs_attention'
                 AND message LIKE '原对话持续被 Codex 桌面进程持有%'""")
@@ -727,7 +762,12 @@ class NightQueue:
                     WHERE thread_id=? AND source IN ('existing','auto','queue') LIMIT 1""",
                                        (thread_id,)).fetchone()
                 if existing:
-                    if existing['turn_id'] != turn_id and existing['status'] not in ('claimed', 'running', 'resuming'):
+                    if (existing['status'] == 'needs_attention' and
+                            existing['message'] == UNCERTAIN_BRIDGE_MESSAGE):
+                        continue
+                    if existing['turn_id'] != turn_id and existing['status'] not in (
+                            'claimed', 'running', 'resuming', 'bridge_pending', 'bridge_claimed',
+                            'bridge_queued', 'bridge_running'):
                         con.execute('''UPDATE night_queue_items SET turn_id=?,status='waiting_quota',
                             message='检测到此对话的新轮次因额度耗尽；额度恢复后优先续接',resume_after=NULL
                             WHERE id=?''', (turn_id, existing['id']))
@@ -849,6 +889,17 @@ class NightQueue:
     def snapshot(self):
         config = self.config()
         items = self.items()
+        blockers = {}
+        for item in items:
+            thread = item['thread_id']
+            if not thread:
+                continue
+            if item['status'] == 'pending' and thread in blockers:
+                blocker = blockers[thread]
+                item['message'] = f"等待同一对话的任务 #{blocker['id']}：{blocker['message'] or blocker['status']}"
+            if item['status'] in ('needs_attention', 'bridge_pending', 'bridge_claimed',
+                                  'bridge_queued', 'bridge_running', 'waiting_quota', 'pending'):
+                blockers.setdefault(thread, item)
         quota = self.store.quota_status()
         reason, reset = quota_gate(quota)
         if not config['enabled']:
@@ -878,7 +929,7 @@ class NightQueue:
 
     def bridge_claim(self):
         """Reserve one locked conversation for the app-owned dispatcher."""
-        if not self.config()['enabled']:
+        if self.restart_requested or not self.config()['enabled']:
             return None
         items = self.items()
         item = next((row for row in items if row['status'] == 'bridge_pending'), None)
@@ -913,7 +964,8 @@ class NightQueue:
         if initial_followup:
             if valid and snapshot.get('turn_status') in ('inProgress', 'in_progress'):
                 return None
-            valid = valid and snapshot.get('turn_id') and snapshot.get('turn_status') in ('completed', 'interrupted')
+            valid = valid and snapshot.get('turn_id') and can_append_followup(
+                snapshot.get('turn_status'), snapshot.get('quota_exhausted'))
             prompt = item['prompt']
         else:
             valid = (valid and snapshot.get('turn_id') == item['turn_id'] and
@@ -934,7 +986,8 @@ class NightQueue:
         return {'id': item['id'], 'thread_id': item['thread_id'], 'prompt': prompt,
                 'model': item['actual_model'] or item['model'],
                 'effort': item['actual_effort'] or item['effort'],
-                'previous_turn_id': snapshot['turn_id']}
+                'previous_turn_id': snapshot['turn_id'],
+                'previous_delivery_turn_id': item.get('delivery_turn_id')}
 
     def bridge_result(self, key, outcome, turn_id=None):
         with self.store.connect() as con:
@@ -945,23 +998,25 @@ class NightQueue:
         if outcome == 'not_sent':
             status, message = 'bridge_pending', '桌面派发未开始；稍后自动重试'
         elif outcome == 'uncertain':
-            status, message = 'needs_attention', '桌面派发结果不确定；请核对原对话，避免重复发送'
+            status, message = 'needs_attention', UNCERTAIN_BRIDGE_MESSAGE
         elif outcome == 'delivered':
             if not turn_id or turn_id == item['anchor_turn_id']:
                 raise ValueError('未核实到新的 Codex 轮次')
             snapshot = self.thread_provider(item['thread_id'])
             if snapshot.get('id') != item['thread_id'] or snapshot.get('turn_id') != turn_id:
-                raise ValueError('目标对话轮次与派发回执不一致')
+                raise ValueError('目标对话轮次与派发回执不一致；请回报待核对')
             status, message = 'bridge_running', '已发送到原对话，等待轮次完成'
         else:
             raise ValueError('未知的桥接结果')
         with self.store.connect() as con:
             updated = con.execute('''UPDATE night_queue_items SET status=?,message=?,turn_id=COALESCE(?,turn_id),
-                bridge_signal_sent=CASE WHEN ?='not_sent' THEN 0 ELSE bridge_signal_sent END,
+                delivery_turn_id=COALESCE(?,delivery_turn_id),
+                bridge_signal_sent=CASE WHEN ?='not_sent' THEN 0 ELSE 1 END,
                 bridge_signal_at=CASE WHEN ?='not_sent' THEN NULL ELSE bridge_signal_at END,
                 resume_after=CASE WHEN ?='not_sent' THEN ? ELSE resume_after END
                 WHERE id=? AND status='bridge_claimed' ''',
                 (status, message, turn_id if outcome == 'delivered' else None,
+                 turn_id if outcome == 'delivered' else None,
                  outcome, outcome, outcome, time.time() + QUOTA_PROBE_INTERVAL, key)).rowcount
         if not updated:
             raise ValueError('桥接任务状态已变化')
@@ -972,6 +1027,11 @@ class NightQueue:
             if item['status'] != 'bridge_running':
                 continue
             snapshot = self.thread_provider(item['thread_id'])
+            superseded = snapshot.get('turn_id') != item['turn_id']
+            if superseded and item.get('delivery_turn_id') == item['turn_id']:
+                history = read_thread_snapshot(item['thread_id'], include_user=True, include_history=True)
+                snapshot = next((turn for turn in history.get('delivery_history', [])
+                                 if turn['turn_id'] == item['turn_id']), snapshot)
             if snapshot.get('turn_id') != item['turn_id']:
                 status, message = 'needs_attention', '原对话出现其他新轮次；请核对桥接任务结果'
             elif snapshot.get('turn_status') == 'completed':
@@ -980,7 +1040,9 @@ class NightQueue:
                 else:
                     status, message = 'completed', '已在原对话完成'
             elif snapshot.get('turn_status') in ('failed', 'interrupted'):
-                if snapshot.get('quota_exhausted'):
+                if superseded:
+                    status, message = 'failed', '已核实送达，原轮次未完成且对话已有后续轮次'
+                elif snapshot.get('quota_exhausted'):
                     status, message = 'waiting_quota', '原对话额度耗尽，等待恢复后续接'
                 else:
                     status, message = 'needs_attention', '原对话轮次未完成，请人工核查'
@@ -990,7 +1052,7 @@ class NightQueue:
                 con.execute('''UPDATE night_queue_items SET status=?,message=?,finished_at=?,
                     resume_after=CASE WHEN ?='waiting_quota' THEN ? ELSE resume_after END
                     WHERE id=? AND status='bridge_running' ''',
-                    (status, message, now() if status in ('completed', 'needs_attention') else None,
+                    (status, message, now() if status in ('completed', 'failed', 'needs_attention') else None,
                      status, time.time() + QUOTA_PROBE_INTERVAL, item['id']))
                 if status in ('completed', 'watching'):
                     con.execute('''UPDATE night_queue_items SET anchor_turn_id=?,turn_id=?
@@ -1010,8 +1072,8 @@ class NightQueue:
                 continue
             with self.store.connect() as con:
                 con.execute("""UPDATE night_queue_items SET status='needs_attention',
-                    message='桌面桥接超过 10 分钟未确认结果；请核对原对话后再处理，避免重复发送',finished_at=?
-                    WHERE id=? AND status='bridge_claimed'""", (now(), item['id']))
+                    message=?,bridge_signal_sent=1,finished_at=?
+                    WHERE id=? AND status='bridge_claimed'""", (UNCERTAIN_BRIDGE_MESSAGE, now(), item['id']))
 
     def _queue_on_dispatcher_thread(self, item):
         """The dispatcher cannot send to itself while its own turn is running."""
@@ -1031,7 +1093,7 @@ class NightQueue:
                     (snapshot['turn_id'], snapshot['turn_id'], item['id']))
             self.wake.set()
             return
-        resumable_failure = (item['source'] in ('auto', 'existing') and
+        resumable_failure = (item['source'] in ('auto', 'existing', 'followup') and
                              snapshot.get('turn_status') == 'failed' and
                              snapshot.get('quota_exhausted'))
         if snapshot.get('turn_status') not in ('completed', 'interrupted') and not resumable_failure:
@@ -1143,9 +1205,9 @@ class NightQueue:
             matched = snapshot.get('user_prompt', '').strip() == expected.strip()
             with self.store.connect() as con:
                 if matched:
-                    con.execute('''UPDATE night_queue_items SET status='bridge_running',turn_id=?,
+                    con.execute('''UPDATE night_queue_items SET status='bridge_running',turn_id=?,delivery_turn_id=?,
                         message='已在原对话开始执行' WHERE id=? AND status='bridge_queued' ''',
-                        (snapshot['turn_id'], item['id']))
+                        (snapshot['turn_id'], snapshot['turn_id'], item['id']))
                 else:
                     # A queued control or user turn may precede this item. The
                     # prompt was already accepted by Codex; never enqueue it twice.
@@ -1158,28 +1220,58 @@ class NightQueue:
         for item in items:
             if item['status'] != 'needs_attention' or not item['bridge_signal_sent'] or not item['thread_id']:
                 continue
-            snapshot = read_thread_snapshot(item['thread_id'], include_user=True)
-            exact_followup = (item['source'] == 'followup' and
-                              snapshot.get('user_prompt', '').strip() == item['prompt'].strip())
-            native_send = (snapshot.get('native_send_marker') and
-                           snapshot.get('turn_id') != item['anchor_turn_id'] and
-                           isinstance(snapshot.get('turn_started_at'), (int, float)) and
-                           item.get('started_at') and
-                           snapshot['turn_started_at'] >= datetime.fromisoformat(item['started_at']).timestamp())
-            if not exact_followup and not native_send:
+            snapshot = read_thread_snapshot(item['thread_id'], include_user=True, include_history=True)
+            if snapshot.get('id') != item['thread_id'] or not item.get('started_at'):
                 continue
+            expected = item['prompt'] if item['source'] == 'followup' else AUTO_CONTINUE_PROMPT
+            dispatcher = self.config().get('bridge_dispatcher_thread_id')
+            envelope = (f'<codex_delegation>\n  <source_thread_id>{dispatcher}</source_thread_id>\n'
+                        f'  <input>{expected}</input>\n</codex_delegation>')
+            started = int(datetime.fromisoformat(item['started_at']).timestamp())
+            history = snapshot.get('delivery_history') or [snapshot]
+            anchor_index = next((index for index, turn in enumerate(history)
+                                 if turn.get('turn_id') == item['anchor_turn_id']), None)
+            if anchor_index is not None:
+                history = history[anchor_index + 1:]
+            matches = []
+            for turn in history:
+                stamp = turn.get('turn_started_at')
+                turn_id = turn.get('turn_id')
+                if (not turn_id or turn_id == item['anchor_turn_id'] or
+                        not isinstance(stamp, (int, float)) or stamp < started):
+                    continue
+                delegated = dispatcher and envelope in turn.get('delegated_outputs', [])
+                if delegated or (turn_id == snapshot.get('turn_id') and turn.get('user_prompt') == expected):
+                    matches.append(turn)
+            if len(matches) != 1:
+                continue
+            turn = matches[0]
+            status, message = 'bridge_running', '已在原对话确认桌面派发，恢复执行跟踪'
+            if turn['turn_id'] != snapshot.get('turn_id'):
+                if turn.get('turn_status') == 'completed':
+                    status = 'completed' if item['source'] == 'followup' else 'watching'
+                    message = '已从历史轮次核实送达并完成'
+                elif turn.get('turn_status') in ('failed', 'interrupted'):
+                    status, message = 'failed', '已核实送达，原轮次未完成且对话已有后续轮次'
+                else:
+                    continue
             with self.store.connect() as con:
-                con.execute('''UPDATE night_queue_items SET status='bridge_running',turn_id=?,
-                    finished_at=NULL,message='已在原对话确认桌面派发，恢复执行跟踪'
-                    WHERE id=? AND status='needs_attention' ''',
-                    (snapshot['turn_id'], item['id']))
+                con.execute('''UPDATE night_queue_items SET status=?,turn_id=?,delivery_turn_id=?,
+                    finished_at=?,message=? WHERE id=? AND status='needs_attention'
+                    AND NOT EXISTS (SELECT 1 FROM night_queue_items
+                        WHERE id!=? AND thread_id=? AND
+                        (delivery_turn_id=? OR (status='completed' AND turn_id=?)))''',
+                    (status, turn['turn_id'], turn['turn_id'],
+                     now() if status in ('completed', 'failed') else None, message, item['id'],
+                     item['id'], item['thread_id'], turn['turn_id'], turn['turn_id']))
 
     def _reconcile_delivered_failures(self, items):
         """A confirmed started turn must not indefinitely block later follow-ups."""
         for item in items:
             if (item['status'] != 'needs_attention' or item['source'] != 'followup' or
                     not item['started_at'] or not item['anchor_turn_id'] or
-                    not item['turn_id'] or item['turn_id'] == item['anchor_turn_id']):
+                    not item['turn_id'] or item['turn_id'] == item['anchor_turn_id'] or
+                    item.get('delivery_turn_id') != item['turn_id']):
                 continue
             try:
                 snapshot = self.thread_provider(item['thread_id'])
@@ -1261,9 +1353,9 @@ class NightQueue:
             has_started = True
             with self.store.connect() as con:
                 con.execute("""UPDATE night_queue_items SET status='running',thread_id=?,
-                    turn_id=COALESCE(?,turn_id),
+                    turn_id=COALESCE(?,turn_id),delivery_turn_id=COALESCE(?,delivery_turn_id),
                     actual_model=?,actual_effort=? WHERE id=?""",
-                    (thread_id, turn_id, item['model'], item['effort'], key))
+                    (thread_id, turn_id, turn_id, item['model'], item['effort'], key))
         try:
             status, message = self.runner.run(item, started)
         except Exception as exc:
@@ -1366,26 +1458,33 @@ class NightQueue:
                     SET status='pending',message=NULL,started_at=NULL,finished_at=NULL
                     WHERE status='needs_attention' AND lower(message) LIKE '%already has an active writer%'""")
             items = self.items()
-            if any(x['status'] in ('bridge_pending', 'bridge_claimed', 'bridge_queued', 'bridge_running') for x in items):
-                return
+            bridge_threads = {x['thread_id'] for x in items if x['status'] in
+                              ('bridge_pending', 'bridge_claimed', 'bridge_queued', 'bridge_running')}
             if any(x['status'] in ('claimed', 'running', 'resuming') for x in items):
                 return
-            waiting = next((x for x in items if x['status'] == 'waiting_quota'), None)
+            waiting = next((x for x in items if x['status'] == 'waiting_quota'
+                            and x['thread_id'] not in bridge_threads), None)
             pending = None
-            blocked_threads = set()
+            blocked_threads = set(bridge_threads)
             for candidate in items:
                 if candidate['status'] not in ('pending', 'needs_attention'):
                     continue
                 thread_id = candidate['thread_id']
                 if thread_id and thread_id in blocked_threads:
                     continue
+                legacy_quota_wait = (candidate['source'] == 'followup' and
+                                     (candidate['message'] or '').startswith('目标对话额度耗尽，等待原轮次优先续接'))
                 if (candidate['status'] == 'needs_attention' or
-                        candidate['resume_after'] and candidate['resume_after'] > time.time()):
+                        (not legacy_quota_wait and candidate['resume_after'] and
+                         candidate['resume_after'] > time.time())):
                     if thread_id:
                         blocked_threads.add(thread_id)
                     continue
                 pending = candidate
                 break
+            if (waiting and pending and waiting['source'] in ('auto', 'existing') and
+                    pending['source'] == 'followup' and pending['thread_id'] == waiting['thread_id']):
+                waiting = None
             pending = waiting or pending
             if not pending:
                 return

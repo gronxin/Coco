@@ -191,6 +191,28 @@ def test_attention_item_does_not_block_other_pending_items(fixture_store, tmp_pa
     assert queue.items()[1]['status'] == 'completed'
 
 
+def test_bridge_claim_survives_restart_and_does_not_block_other_threads(fixture_store, tmp_path):
+    store, _ = fixture_store
+    models = lambda: [{'id': 'm', 'efforts': ['medium'], 'default_effort': 'medium'}]
+    runner = FakeRunner()
+    queue = NightQueue(store, runner, models)
+    store.refresh_quota = lambda: quota()
+    body = {'title': 'task', 'prompt': 'work', 'cwd': str(tmp_path), 'model': 'm', 'effort': 'medium'}
+    first = queue.add(body)
+    second = queue.add(body)
+    third = queue.add(body)
+    with store.connect() as con:
+        con.execute("UPDATE night_queue_items SET status='bridge_claimed',thread_id='locked' WHERE id=?", (first,))
+        con.execute("UPDATE night_queue_items SET thread_id='locked',source='followup' WHERE id=?", (second,))
+    queue.update_config({'enabled': True})
+    queue = NightQueue(store, runner, models)
+    assert queue.items()[0]['status'] == 'bridge_claimed'
+    assert f'#{first}' in queue.snapshot()['items'][1]['message']
+    queue.tick()
+    assert [call[0] for call in runner.calls] == [third]
+    assert queue.items()[1]['status'] == 'pending'
+
+
 def test_delivered_failed_followup_releases_later_same_thread_item_after_new_turn(fixture_store, tmp_path):
     store, _ = fixture_store
     thread_id = '11111111-1111-1111-1111-111111111111'
@@ -213,7 +235,7 @@ def test_delivered_failed_followup_releases_later_same_thread_item_after_new_tur
     first = queue.add(body)
     second = queue.add({**body, 'title': 'later', 'prompt': 'Next work'})
     with store.connect() as con:
-        con.execute("""UPDATE night_queue_items SET status='needs_attention',turn_id='failed-turn',
+        con.execute("""UPDATE night_queue_items SET status='needs_attention',turn_id='failed-turn',delivery_turn_id='failed-turn',
             started_at=?,message='原对话出现新的轮次或无法核对中断轮次，请人工核查'
             WHERE id=?""", (datetime.now(timezone.utc).isoformat(), first))
     state.update(turn_id='newer-turn', turn_status='inProgress')
@@ -254,6 +276,46 @@ def test_uncertain_followup_delivery_keeps_later_same_thread_item_blocked(fixtur
     assert queue.items()[0]['status'] == 'needs_attention'
     assert queue.items()[1]['status'] == 'pending'
     assert runner.calls == []
+
+
+def test_uncertain_auto_resume_requires_exact_desktop_delegation(fixture_store, monkeypatch):
+    import analyzer.night_queue as module
+    store, _ = fixture_store
+    queue = NightQueue(store, FakeRunner(), lambda: [])
+    dispatcher = '11111111-1111-1111-1111-111111111111'
+    target = '22222222-2222-2222-2222-222222222222'
+    queue.update_config({'bridge_dispatcher_thread_id': dispatcher})
+    with store.connect() as con:
+        con.execute('''INSERT INTO night_queue_items
+            (position,title,prompt,cwd,model,effort,status,source,thread_id,turn_id,
+             anchor_turn_id,created_at,started_at,bridge_signal_sent,message)
+            VALUES (1,'Resume','','/tmp','m','medium','needs_attention','auto',?,
+                'anchor','anchor',?,?,1,?)''',
+            (target, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00.500Z',
+             module.UNCERTAIN_BRIDGE_MESSAGE))
+    snapshot = {'id': target, 'turn_id': 'new-turn', 'turn_started_at': 1767225600}
+    monkeypatch.setattr(module, 'read_thread_snapshot', lambda *args, **kwargs: snapshot)
+    def envelope(source):
+        return (f'<codex_delegation>\n  <source_thread_id>{source}</source_thread_id>\n'
+                f'  <input>{module.AUTO_CONTINUE_PROMPT}</input>\n</codex_delegation>')
+    snapshot['delegated_outputs'] = [envelope(target)]
+    queue._poll_uncertain_deliveries(queue.items())
+    assert queue.items()[0]['status'] == 'needs_attention'
+    with store.connect() as con:
+        con.execute("UPDATE night_queue_items SET source='followup',turn_id='unrelated'")
+    queue.thread_provider = lambda _: {**snapshot, 'turn_status': 'completed'}
+    queue._reconcile_delivered_failures(queue.items())
+    assert queue.items()[0]['status'] == 'needs_attention'
+    with store.connect() as con:
+        con.execute("UPDATE night_queue_items SET source='auto',turn_id='anchor'")
+    snapshot['delivery_history'] = [
+        {**snapshot, 'delegated_outputs': [envelope(dispatcher)], 'turn_status': 'completed'},
+    ]
+    snapshot['turn_id'] = 'later-turn'
+    queue._poll_uncertain_deliveries(queue.items())
+    row = NightQueue(store, FakeRunner(), lambda: []).items()[0]
+    assert row['status'] == 'watching'
+    assert row['delivery_turn_id'] == 'new-turn'
 
 
 def test_deferred_followup_preserves_order_within_target_thread(fixture_store, tmp_path):
@@ -418,7 +480,9 @@ def test_followup_runner_sends_prompt_to_selected_thread_and_waits_for_active_tu
         2: {'thread': {'id': 'selected-thread'}},
         3: {'turn': {'id': 'new-turn'}},
     }[request_id])
-    monkeypatch.setattr(module, '_latest_turn', lambda *_: {'id': 'old-turn', 'status': 'completed'})
+    monkeypatch.setattr(module, '_latest_turn', lambda *_: {
+        'id': 'old-turn', 'status': 'failed', 'error': {'codexErrorInfo': 'usageLimitExceeded'},
+    })
     reader.values.put({'method': 'turn/completed', 'params': {'turn': {'id': 'new-turn', 'status': 'completed'}}})
     item = {'source': 'followup', 'status': 'pending', 'thread_id': 'selected-thread',
             'turn_id': 'old-turn', 'anchor_turn_id': 'old-turn', 'cwd': str(tmp_path),
@@ -1004,3 +1068,19 @@ def test_auto_discovery_reuses_existing_queue_record_for_later_failed_turn(fixtu
     assert len(queue.items()) == 1
     assert queue.items()[0]['status'] == 'waiting_quota'
     assert queue.items()[0]['turn_id'] == 'new-failed-turn'
+
+
+def test_discovery_preserves_inflight_bridge_when_new_turn_hits_quota(fixture_store, tmp_path):
+    store, _ = fixture_store
+    candidate = {'id': 'thread-existing', 'turn_id': 'new-failure', 'updated_at': 20}
+    queue = NightQueue(store, FakeRunner(), lambda: [],
+                       discovery_provider=lambda **_: ([candidate], 20))
+    with store.connect() as con:
+        con.execute("""INSERT INTO night_queue_items
+            (position,title,prompt,cwd,model,effort,status,thread_id,turn_id,source,created_at)
+            VALUES (1,'Original','',?,'m','medium','bridge_claimed',
+                    'thread-existing','old-failure','auto',?)""",
+                    (str(tmp_path), datetime.now(timezone.utc).isoformat()))
+    queue._discover(queue.items())
+    item = queue.items()[0]
+    assert (item['status'], item['turn_id']) == ('bridge_claimed', 'old-failure')
