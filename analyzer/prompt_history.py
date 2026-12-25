@@ -78,7 +78,7 @@ class PromptHistory:
         meta = {}
         prompts = []
         active_turn = None
-        with path.open(errors='replace') as stream:
+        with path.open(encoding='utf-8', errors='replace') as stream:
             for raw in stream:
                 try:
                     entry = json.loads(raw)

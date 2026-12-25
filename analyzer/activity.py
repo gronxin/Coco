@@ -364,7 +364,7 @@ def read_turn_activity(paths, source_root, turn_ids):
             continue
         active = None
         try:
-            stream = path.open(errors='replace')
+            stream = path.open(encoding='utf-8', errors='replace')
         except OSError:
             continue
         with stream:
