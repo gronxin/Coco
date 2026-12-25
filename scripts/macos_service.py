@@ -17,7 +17,7 @@ RUNTIME = Path.home() / 'Library' / 'Application Support' / 'CodexTokenAnalyzer'
 DATA = RUNTIME / 'data'
 BACKEND_DIR = RUNTIME / 'backend'
 PLIST = Path.home() / 'Library' / 'LaunchAgents' / f'{LABEL}.plist'
-TARGET = f'gui/{os.getuid()}/{LABEL}'
+TARGET = f'gui/{os.getuid()}/{LABEL}' if sys.platform == 'darwin' else ''
 
 
 def launchctl_uid() -> int:

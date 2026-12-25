@@ -14,7 +14,7 @@ LABEL = 'local.codex-token-analyzer.overlay'
 ROOT = Path(__file__).resolve().parent.parent
 RUNTIME = Path.home() / 'Library' / 'Application Support' / 'CodexTokenAnalyzer'
 PLIST = Path.home() / 'Library' / 'LaunchAgents' / f'{LABEL}.plist'
-TARGET = f'gui/{os.getuid()}/{LABEL}'
+TARGET = f'gui/{os.getuid()}/{LABEL}' if sys.platform == 'darwin' else ''
 BINARY = RUNTIME / 'codex-quota-overlay'
 COMPILED = ROOT / '.build' / 'codex-quota-overlay'
 
