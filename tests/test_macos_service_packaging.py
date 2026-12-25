@@ -9,8 +9,9 @@ import macos_service_support as sup
 
 
 @pytest.fixture(autouse=True)
-def macos_platform(monkeypatch):
+def macos_platform(monkeypatch, tmp_path):
     monkeypatch.setattr(macos_service, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(macos_service, "DATA", tmp_path / "rt" / "data")
 
 
 def test_path_env_covers_codex_locations(tmp_path):
