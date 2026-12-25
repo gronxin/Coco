@@ -42,5 +42,5 @@ def test_prompt_reader_requires_explicit_user_origin(tmp_path):
                message('标记数量不符', []),
                message('<future-app-context>automatic</future-app-context>', ['user.text']),
                message('真正的需求', ['user.text'])]
-    path.write_text(''.join(json.dumps(entry, ensure_ascii=False) + '\n' for entry in entries))
+    path.write_text(''.join(json.dumps(entry, ensure_ascii=False) + '\n' for entry in entries), encoding='utf-8')
     assert [item['text'] for item in PromptHistory._read_file(path)['prompts']] == ['真正的需求']

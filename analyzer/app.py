@@ -164,7 +164,7 @@ def create_app(store=None, background=True):
             initialized=con.execute("SELECT 1 FROM config WHERE key='prices_initialized_v2'").fetchone()
             if not initialized:
                 if seed.exists():
-                    for p in json.loads(seed.read_text()):
+                    for p in json.loads(seed.read_text(encoding='utf-8')):
                         existing=[]
                         for row in con.execute('SELECT data FROM prices'):
                             current=json.loads(row[0])

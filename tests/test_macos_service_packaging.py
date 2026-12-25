@@ -1,6 +1,6 @@
 import sys
 from types import SimpleNamespace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -15,9 +15,10 @@ def macos_platform(monkeypatch, tmp_path):
 
 
 def test_path_env_covers_codex_locations(tmp_path):
-    env = sup.build_path_env(tmp_path)
+    home = PurePosixPath("/Users/test")
+    env = sup.build_path_env(home)
     for part in ("/opt/homebrew/bin", "/usr/local/bin",
-                 str(tmp_path / ".npm-global" / "bin"), "/usr/bin", "/bin"):
+                 str(home / ".npm-global" / "bin"), "/usr/bin", "/bin"):
         assert part in env.split(":")
 
 
