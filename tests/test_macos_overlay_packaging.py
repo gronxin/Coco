@@ -1,10 +1,16 @@
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import macos_overlay
 import macos_overlay_support as sup
+
+
+@pytest.fixture(autouse=True)
+def macos_platform(monkeypatch):
+    monkeypatch.setattr(macos_overlay, "sys", SimpleNamespace(platform="darwin"))
 
 
 def test_resolve_prebuilt(tmp_path):

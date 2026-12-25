@@ -63,6 +63,7 @@ def test_queue_branding_preserves_machine_identifiers_in_initialize_request(monk
             return {}
 
     process = Process()
+    monkeypatch.setattr(module, '_codex_command', lambda: ['codex', 'app-server', '--stdio'])
     monkeypatch.setattr(module.subprocess, 'Popen', lambda *_args, **_kwargs: process)
     monkeypatch.setattr(module, '_JsonLineReader', Reader)
     monkeypatch.setattr(module, '_send', lambda _process, request: sent.append(request))
